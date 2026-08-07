@@ -792,6 +792,7 @@ def _load_pretrained(run: Path) -> bool:
     print("  Using pretrained models from pretrained/")
     import shutil
 
+    models_dir = run / "models"
     # v2 backbone (2000-pt model)
     v2_dir = models_dir / "idw_residual_k8_s20260801_2000pt"
     v2_dir.mkdir(parents=True, exist_ok=True)
