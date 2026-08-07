@@ -792,16 +792,8 @@ def _load_pretrained(run: Path) -> bool:
     print("  Using pretrained models from pretrained/")
     import shutil
 
-    # v2 backbone
-    models_dir = run / "models"
-    # Find which checkpoint path the pipeline expects
-    # Try to detect existing seed from any idw_residual dir
-    v2_dir = None
-    for d in sorted(models_dir.glob("idw_residual_k8_*"), reverse=True):
-        v2_dir = d
-        break
-    if v2_dir is None:
-        v2_dir = models_dir / "idw_residual_k8_s20260801_2000pt"
+    # v2 backbone (2000-pt model)
+    v2_dir = models_dir / "idw_residual_k8_s20260801_2000pt"
     v2_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy(pretrained / "v2_backbone.pt", v2_dir / "best.pt")
 
