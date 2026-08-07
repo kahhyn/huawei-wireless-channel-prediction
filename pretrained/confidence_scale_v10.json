@@ -1,0 +1,198 @@
+{
+  "completed_at": "2026-08-01T09:05:11.843876+00:00",
+  "fit_scope": "radial phase, scale targets, ridge strengths, and normalizers use training positions only",
+  "outer_validation_target_usage": "none during fit or selection",
+  "train_samples": 1600,
+  "valid_train_samples": 1574,
+  "inner_fit_samples": 1259,
+  "inner_validation_samples": 315,
+  "scale_bounds": [
+    0.1,
+    1.2
+  ],
+  "inner_energy_radial": {
+    "k": -140.24999999996368,
+    "bias": [
+      0.9998487729242672,
+      -0.017390551510426153
+    ],
+    "constant_scale": 0.7839425219403308,
+    "constant_inner_validation_global_nmse": 0.751527029587508
+  },
+  "basic_scale": {
+    "selected": {
+      "alpha": 0.001,
+      "inner_validation_global_nmse": 0.7447552439819289,
+      "inner_validation_position_nmse_q90": 2.830017317668809,
+      "inner_validation_scale_mean": 0.7550457119941711,
+      "inner_validation_scale_min": 0.10000000149011612,
+      "inner_validation_scale_max": 1.0734705924987793
+    },
+    "trials": [
+      {
+        "alpha": 0.0,
+        "inner_validation_global_nmse": 0.7447552463922262,
+        "inner_validation_position_nmse_q90": 2.830018241331314,
+        "inner_validation_scale_mean": 0.7550456523895264,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.0734708309173584
+      },
+      {
+        "alpha": 0.001,
+        "inner_validation_global_nmse": 0.7447552439819289,
+        "inner_validation_position_nmse_q90": 2.830017317668809,
+        "inner_validation_scale_mean": 0.7550457119941711,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.0734705924987793
+      },
+      {
+        "alpha": 0.01,
+        "inner_validation_global_nmse": 0.7447552810078744,
+        "inner_validation_position_nmse_q90": 2.830008988392587,
+        "inner_validation_scale_mean": 0.7550457119941711,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.0734684467315674
+      },
+      {
+        "alpha": 0.1,
+        "inner_validation_global_nmse": 0.7447556173363965,
+        "inner_validation_position_nmse_q90": 2.8299256656417557,
+        "inner_validation_scale_mean": 0.7550462484359741,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.0734474658966064
+      },
+      {
+        "alpha": 1.0,
+        "inner_validation_global_nmse": 0.7447589746289244,
+        "inner_validation_position_nmse_q90": 2.829096357830563,
+        "inner_validation_scale_mean": 0.7550512552261353,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.0732382535934448
+      },
+      {
+        "alpha": 10.0,
+        "inner_validation_global_nmse": 0.7447876968683003,
+        "inner_validation_position_nmse_q90": 2.8241669881292464,
+        "inner_validation_scale_mean": 0.7551137804985046,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.071155071258545
+      },
+      {
+        "alpha": 100.0,
+        "inner_validation_global_nmse": 0.7450047304724802,
+        "inner_validation_position_nmse_q90": 2.871469160350326,
+        "inner_validation_scale_mean": 0.7558194994926453,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.0514410734176636
+      },
+      {
+        "alpha": 1000.0,
+        "inner_validation_global_nmse": 0.7464159071079787,
+        "inner_validation_position_nmse_q90": 2.7838933271471036,
+        "inner_validation_scale_mean": 0.7627279162406921,
+        "inner_validation_scale_min": 0.29127758741378784,
+        "inner_validation_scale_max": 0.940549373626709
+      }
+    ]
+  },
+  "pointcloud_scale": {
+    "selected": {
+      "alpha": 100.0,
+      "inner_validation_global_nmse": 0.7413929791830831,
+      "inner_validation_position_nmse_q90": 1.73293870110463,
+      "inner_validation_scale_mean": 0.47101595997810364,
+      "inner_validation_scale_min": 0.10000000149011612,
+      "inner_validation_scale_max": 1.0167421102523804
+    },
+    "trials": [
+      {
+        "alpha": 0.0,
+        "inner_validation_global_nmse": 0.7436574330456504,
+        "inner_validation_position_nmse_q90": 1.8965053479442087,
+        "inner_validation_scale_mean": 0.4939557611942291,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.2000000476837158
+      },
+      {
+        "alpha": 0.001,
+        "inner_validation_global_nmse": 0.7436573127807509,
+        "inner_validation_position_nmse_q90": 1.8965049121642008,
+        "inner_validation_scale_mean": 0.49395471811294556,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.2000000476837158
+      },
+      {
+        "alpha": 0.01,
+        "inner_validation_global_nmse": 0.7436562385546184,
+        "inner_validation_position_nmse_q90": 1.8965013367269081,
+        "inner_validation_scale_mean": 0.4939447343349457,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.2000000476837158
+      },
+      {
+        "alpha": 0.1,
+        "inner_validation_global_nmse": 0.7436455130072092,
+        "inner_validation_position_nmse_q90": 1.8964659969210345,
+        "inner_validation_scale_mean": 0.4938459098339081,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.2000000476837158
+      },
+      {
+        "alpha": 1.0,
+        "inner_validation_global_nmse": 0.7435416263031361,
+        "inner_validation_position_nmse_q90": 1.8899542019278803,
+        "inner_validation_scale_mean": 0.4928848147392273,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.2000000476837158
+      },
+      {
+        "alpha": 10.0,
+        "inner_validation_global_nmse": 0.7427638147735174,
+        "inner_validation_position_nmse_q90": 1.836640823597768,
+        "inner_validation_scale_mean": 0.4852534830570221,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.180440902709961
+      },
+      {
+        "alpha": 100.0,
+        "inner_validation_global_nmse": 0.7413929791830831,
+        "inner_validation_position_nmse_q90": 1.73293870110463,
+        "inner_validation_scale_mean": 0.47101595997810364,
+        "inner_validation_scale_min": 0.10000000149011612,
+        "inner_validation_scale_max": 1.0167421102523804
+      },
+      {
+        "alpha": 1000.0,
+        "inner_validation_global_nmse": 0.7435346308158451,
+        "inner_validation_position_nmse_q90": 1.8682541649921671,
+        "inner_validation_scale_mean": 0.54571133852005,
+        "inner_validation_scale_min": 0.1799854338169098,
+        "inner_validation_scale_max": 0.9286097884178162
+      }
+    ],
+    "pointcloud_columns": [
+      "los_min_clearance",
+      "los_fraction_lt_0p3",
+      "los_fraction_lt_0p5",
+      "los_obstructed_0p5",
+      "los_first_obstruction_fraction",
+      "nearest_wall_distance",
+      "wall_points_within_5m",
+      "wall_points_within_10m"
+    ]
+  },
+  "full_energy_radial": {
+    "k": -140.24999999996368,
+    "bias": [
+      0.9996002274855783,
+      -0.02827340111801383
+    ],
+    "constant_scale": 0.8019716681329736
+  },
+  "shuffled_control": {
+    "permutation_seed": 20260817,
+    "validation_permutation_seed": 20260818,
+    "ridge_alpha_matched_to_pointcloud": 100.0
+  },
+  "evidence_level": "exploratory_post_hoc_single_outer_split"
+}

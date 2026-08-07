@@ -124,26 +124,30 @@ def step_prepare(args) -> dict:
 # Step 2: Train v2 backbone
 # ============================================================================
 def step_train_v2(args) -> dict:
+    """Three-stage v2 training with 2000-pt inner holdout.
+
+    Stage 1: 1600/400 → find best_epoch (keeps compat with existing split)
+    Stage 2: 1800/200 inner holdout from all 2000 → find best_epoch_2000
+    Stage 3: retrain on all 2000 for best_epoch_2000
+    """
     import shutil
     from wireless_baseline.residual_pipeline import train_idw_residual
 
     run = args.run_dir
     ckpt_2000 = run / "models" / f"idw_residual_k8_s{args.seed}_2000pt" / "best.pt"
 
-    # Skip if 2000-pt model already trained
     if ckpt_2000.exists():
         print(f"  v2 2000-pt checkpoint exists, skipping")
         return {"checkpoint": str(ckpt_2000)}
 
     device = _get_device(args)
 
-    # ---- Stage 1: train on 1600/400 to find best epoch ----
+    # ---- Stage 1: 1600/400 baseline (keep for validation reference) ----
     ckpt_1600 = run / "models" / f"idw_residual_k8_s{args.seed}" / "best.pt"
-    best_epoch = args.epochs  # default
     if not ckpt_1600.exists():
-        print(f"  [Stage 1] Training v2 on 1600/400 (epochs={args.epochs}, device={device})")
+        print(f"  [Stage 1] Training v2 on 1600/400 ({args.epochs} epochs, {device})")
         t0 = time.time()
-        result = train_idw_residual(
+        r1 = train_idw_residual(
             run, k=8, device_requested=device, seed=args.seed,
             hidden_dim=48, cell_dim=32, max_logit_residual=0.75,
             epochs=args.epochs, batch_size=args.batch_size,
@@ -151,65 +155,88 @@ def step_train_v2(args) -> dict:
             nmse_guard_weight=0.01, residual_regularization=1e-3,
             patience=40, print_every=10,
         )
-        best_epoch = result["best_epoch"]
-        print(f"  Stage 1 done in {time.time()-t0:.0f}s, best_epoch={best_epoch}")
+        print(f"  Stage 1 done in {time.time()-t0:.0f}s, best_epoch={r1['best_epoch']}")
     else:
-        # Read best epoch from existing result
-        result_path = run / "models" / f"idw_residual_k8_s{args.seed}" / "train_result.json"
-        if result_path.exists():
-            with open(result_path) as f:
-                best_epoch = json.load(f).get("best_epoch", args.epochs)
-        print(f"  [Stage 1] 1600/400 model exists, best_epoch={best_epoch}")
+        print(f"  [Stage 1] 1600/400 model exists, skipping")
 
-    # ---- Stage 2: retrain on ALL 2000 for best_epoch ----
-    if best_epoch <= 0:
-        print(f"  [Stage 2] best_epoch=0 (IDW without residual is optimal), "
-              f"copying 1600-pt model as 2000-pt")
-        ckpt_2000.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(ckpt_1600, ckpt_2000)
-        # Restore split (was backed up but not modified)
-        split_backup = run / "split_1600_400.npz"
-        if split_backup.exists():
-            shutil.copy(split_backup, run / "split.npz")
-        return {"checkpoint": str(ckpt_2000), "best_epoch": 0}
-
-    print(f"  [Stage 2] Retraining v2 on all 2000 for {best_epoch} epochs")
-    # Temporarily create a split with all 2000 as training
+    # ---- Stage 2: inner holdout from 2000 (1800/200) ----
     split_path = run / "split.npz"
     split_backup = run / "split_1600_400.npz"
     if not split_backup.exists():
         shutil.copy(split_path, split_backup)
-    # Create all-2000 split: train=all 2000, val=first 400 (placeholder)
+
+    # Create inner split: 1800 train / 200 val, stratified by random perm
+    rng = np.random.RandomState(args.seed + 1)
+    perm = rng.permutation(2000)
+    inner_train = perm[:1800].astype(np.int32)
+    inner_val = perm[1800:].astype(np.int32)
+
     np.savez(split_path,
              original_indices=np.arange(2000, dtype=np.int64),
-             train_indices=np.arange(2000, dtype=np.int32),
-             val_indices=np.arange(1600, 2000, dtype=np.int32))
-    # Delete old 1600-pt checkpoint so retraining doesn't refuse
+             train_indices=inner_train,
+             val_indices=inner_val)
+
+    # Remove old checkpoint so training can write fresh
     old_ckpt = run / "models" / f"idw_residual_k8_s{args.seed}" / "best.pt"
     if old_ckpt.exists():
         old_ckpt.unlink()
 
+    print(f"  [Stage 2] Inner holdout: 1800 train / 200 val, finding best_epoch")
     t0 = time.time()
-    result = train_idw_residual(
+    r2 = train_idw_residual(
         run, k=8, device_requested=device, seed=args.seed,
         hidden_dim=48, cell_dim=32, max_logit_residual=0.75,
-        epochs=best_epoch, batch_size=args.batch_size,
+        epochs=args.epochs, batch_size=args.batch_size,
         learning_rate=args.lr, weight_decay=1e-6,
         nmse_guard_weight=0.01, residual_regularization=1e-3,
-        patience=best_epoch + 10, print_every=max(10, best_epoch // 5),
+        patience=40, print_every=20,
+    )
+    best_epoch_2000 = r2["best_epoch"]
+    print(f"  Stage 2 done in {time.time()-t0:.0f}s, best_epoch_2000={best_epoch_2000}")
+
+    # ---- Stage 3: retrain on ALL 2000 for best_epoch_2000 ----
+    if best_epoch_2000 <= 0:
+        print(f"  [Stage 3] best_epoch=0, using IDW (no residual)")
+        ckpt_2000.parent.mkdir(parents=True, exist_ok=True)
+        # Copy the Stage 2 epoch-0 weights (which are just IDW)
+        ckpt_new = run / "models" / f"idw_residual_k8_s{args.seed}" / "best.pt"
+        if ckpt_new.exists():
+            shutil.copy(ckpt_new, ckpt_2000)
+        shutil.copy(split_backup, split_path)
+        return {"checkpoint": str(ckpt_2000), "best_epoch_2000": 0}
+
+    # All-2000 split
+    np.savez(split_path,
+             original_indices=np.arange(2000, dtype=np.int64),
+             train_indices=np.arange(2000, dtype=np.int32),
+             val_indices=np.arange(0, 400, dtype=np.int32))  # placeholder val
+
+    # Remove checkpoint from Stage 2
+    if old_ckpt.exists():
+        old_ckpt.unlink()
+
+    print(f"  [Stage 3] Retraining on all 2000 for {best_epoch_2000} epochs")
+    t0 = time.time()
+    r3 = train_idw_residual(
+        run, k=8, device_requested=device, seed=args.seed,
+        hidden_dim=48, cell_dim=32, max_logit_residual=0.75,
+        epochs=best_epoch_2000, batch_size=args.batch_size,
+        learning_rate=args.lr, weight_decay=1e-6,
+        nmse_guard_weight=0.01, residual_regularization=1e-3,
+        patience=best_epoch_2000 + 10, print_every=max(10, best_epoch_2000 // 5),
     )
 
-    # Rename checkpoint to 2000pt
-    ckpt_new = run / "models" / f"idw_residual_k8_s{args.seed}" / "best.pt"
+    # Copy final checkpoint
+    ckpt_final = run / "models" / f"idw_residual_k8_s{args.seed}" / "best.pt"
     ckpt_2000.parent.mkdir(parents=True, exist_ok=True)
-    if ckpt_new.exists():
-        shutil.copy(ckpt_new, ckpt_2000)
+    if ckpt_final.exists():
+        shutil.copy(ckpt_final, ckpt_2000)
 
     # Restore original split
     shutil.copy(split_backup, split_path)
 
-    print(f"  Stage 2 done in {time.time()-t0:.0f}s, 2000-pt model at {ckpt_2000}")
-    return {"checkpoint": str(ckpt_2000), "best_epoch": best_epoch}
+    print(f"  Stage 3 done in {time.time()-t0:.0f}s, 2000-pt model at {ckpt_2000}")
+    return {"checkpoint": str(ckpt_2000), "best_epoch_2000": best_epoch_2000}
 
 
 # ============================================================================
@@ -731,6 +758,46 @@ def _find_checkpoint(run, seed=None):
 
 
 # ============================================================================
+# Pretrained model loader
+# ============================================================================
+def _load_pretrained(run: Path) -> bool:
+    """Copy pretrained models into run directory. Returns True if successful."""
+    pretrained = HERE / "pretrained"
+    if not pretrained.exists() or not (pretrained / "v2_backbone.pt").exists():
+        return False
+
+    print("  Using pretrained models from pretrained/")
+    import shutil
+
+    # v2 backbone
+    models_dir = run / "models"
+    # Find which checkpoint path the pipeline expects
+    # Try to detect existing seed from any idw_residual dir
+    v2_dir = None
+    for d in sorted(models_dir.glob("idw_residual_k8_*"), reverse=True):
+        v2_dir = d
+        break
+    if v2_dir is None:
+        v2_dir = models_dir / "idw_residual_k8_s20260801_2000pt"
+    v2_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy(pretrained / "v2_backbone.pt", v2_dir / "best.pt")
+
+    # Phase targets
+    shutil.copy(pretrained / "global_phase_targets_v8.npz", run / "global_phase_targets_v8.npz")
+
+    # Pointcloud geometry
+    if not (run / "pointcloud_geometry_v9.npz").exists():
+        shutil.copy(pretrained / "pointcloud_geometry_v9.npz", run / "pointcloud_geometry_v9.npz")
+
+    # Confidence scale
+    if not (run / "confidence_scale_v10.npz").exists():
+        shutil.copy(pretrained / "confidence_scale_v10.npz", run / "confidence_scale_v10.npz")
+
+    print(f"  Pretrained models loaded into {run}")
+    return True
+
+
+# ============================================================================
 # Main
 # ============================================================================
 def main():
@@ -739,6 +806,9 @@ def main():
         args.run_dir = args.data_dir / "v10_run"
     args.run_dir.mkdir(parents=True, exist_ok=True)
     seed_everything(args.seed)
+
+    # Check for pretrained models
+    has_pretrained = _load_pretrained(args.run_dir)
 
     print(f"V10 Full Pipeline")
     print(f"  Data: {args.data_dir}")
@@ -749,19 +819,22 @@ def main():
     print(f"\n{'='*50}\nSTEP 1: Prepare Data\n{'='*50}")
     step_prepare(args)
 
-    # Step 2: Train v2
-    print(f"\n{'='*50}\nSTEP 2: Train V2 Backbone\n{'='*50}")
-    step_train_v2(args)
+    if has_pretrained:
+        print(f"\n{'='*50}\nSKIPPING training — using pretrained models\n{'='*50}")
+    else:
+        # Step 2: Train v2
+        print(f"\n{'='*50}\nSTEP 2: Train V2 Backbone\n{'='*50}")
+        step_train_v2(args)
 
-    # Step 3: Cache + geometry + phase + scale
-    print(f"\n{'='*50}\nSTEP 3: Cache, Geometry, Phase, Scale\n{'='*50}")
-    step_cache_all(args)
+        # Step 3: Cache + geometry + phase + scale
+        print(f"\n{'='*50}\nSTEP 3: Cache, Geometry, Phase, Scale\n{'='*50}")
+        step_cache_all(args)
 
-    # Step 4: Evaluate
-    print(f"\n{'='*50}\nSTEP 4: Evaluate\n{'='*50}")
-    step_evaluate(args)
+        # Step 4: Evaluate
+        print(f"\n{'='*50}\nSTEP 4: Evaluate\n{'='*50}")
+        step_evaluate(args)
 
-    # Step 5: Generate submissions
+    # Step 5: Generate submissions (always runs — uses available models)
     print(f"\n{'='*50}\nSTEP 5: Generate Submissions\n{'='*50}")
     step_submit(args)
 
