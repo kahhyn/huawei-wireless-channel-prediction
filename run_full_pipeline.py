@@ -159,49 +159,69 @@ def step_train_v2(args) -> dict:
     else:
         print(f"  [Stage 1] 1600/400 model exists, skipping")
 
-    # ---- Stage 2: inner holdout from 2000 (1800/200) ----
+    # ---- Stage 2: 5-fold CV from 2000 (1600/400 per fold) ----
     split_path = run / "split.npz"
     split_backup = run / "split_1600_400.npz"
     if not split_backup.exists():
         shutil.copy(split_path, split_backup)
 
-    # Create inner split: 1800 train / 200 val, stratified by random perm
-    rng = np.random.RandomState(args.seed + 1)
-    perm = rng.permutation(2000)
-    inner_train = perm[:1800].astype(np.int32)
-    inner_val = perm[1800:].astype(np.int32)
-
-    np.savez(split_path,
-             original_indices=np.arange(2000, dtype=np.int64),
-             train_indices=inner_train,
-             val_indices=inner_val)
-
-    # Remove old checkpoint so training can write fresh
-    old_ckpt = run / "models" / f"idw_residual_k8_s{args.seed}" / "best.pt"
+    # Backup and remove old checkpoint
+    old_ckpt_dir = run / "models" / f"idw_residual_k8_s{args.seed}"
+    old_ckpt = old_ckpt_dir / "best.pt"
+    ckpt_backup_dir = run / "models" / f"idw_residual_k8_s{args.seed}_stage1_backup"
     if old_ckpt.exists():
-        old_ckpt.unlink()
+        ckpt_backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy(old_ckpt, ckpt_backup_dir / "best.pt")
 
-    print(f"  [Stage 2] Inner holdout: 1800 train / 200 val, finding best_epoch")
+    rng = np.random.RandomState(args.seed + 100)
+    perm = rng.permutation(2000)
+    fold_size = 400
+    best_epochs = []
+
+    print(f"  [Stage 2] 5-fold CV: 1600 train / 400 val per fold")
     t0 = time.time()
-    r2 = train_idw_residual(
-        run, k=8, device_requested=device, seed=args.seed,
-        hidden_dim=48, cell_dim=32, max_logit_residual=0.75,
-        epochs=args.epochs, batch_size=args.batch_size,
-        learning_rate=args.lr, weight_decay=1e-6,
-        nmse_guard_weight=0.01, residual_regularization=1e-3,
-        patience=40, print_every=20,
-    )
-    best_epoch_2000 = r2["best_epoch"]
-    print(f"  Stage 2 done in {time.time()-t0:.0f}s, best_epoch_2000={best_epoch_2000}")
+    for fold in range(5):
+        val_start = fold * fold_size
+        val_end = val_start + fold_size
+        fold_val = perm[val_start:val_end].astype(np.int32)
+        fold_train = np.concatenate([
+            perm[:val_start], perm[val_end:]
+        ]).astype(np.int32)
+
+        np.savez(split_path,
+                 original_indices=np.arange(2000, dtype=np.int64),
+                 train_indices=fold_train,
+                 val_indices=fold_val)
+
+        # Remove previous checkpoint
+        if old_ckpt_dir.exists():
+            shutil.rmtree(old_ckpt_dir)
+
+        r_fold = train_idw_residual(
+            run, k=8, device_requested=device, seed=args.seed,
+            hidden_dim=48, cell_dim=32, max_logit_residual=0.75,
+            epochs=args.epochs, batch_size=args.batch_size,
+            learning_rate=args.lr, weight_decay=1e-6,
+            nmse_guard_weight=0.01, residual_regularization=1e-3,
+            patience=40, print_every=50,
+        )
+        be = r_fold["best_epoch"]
+        best_epochs.append(be)
+        print(f"    Fold {fold+1}/5: best_epoch={be}  val_score={r_fold['best_validation_full_score']:.6f}")
+
+    best_epoch_2000 = int(np.median(best_epochs))
+    elapsed = time.time() - t0
+    print(f"  Stage 2 done in {elapsed:.0f}s: best_epochs={best_epochs} → median={best_epoch_2000}")
 
     # ---- Stage 3: retrain on ALL 2000 for best_epoch_2000 ----
     if best_epoch_2000 <= 0:
-        print(f"  [Stage 3] best_epoch=0, using IDW (no residual)")
+        print(f"  [Stage 3] best_epoch=0 (IDW baseline), copying any CV fold model")
         ckpt_2000.parent.mkdir(parents=True, exist_ok=True)
-        # Copy the Stage 2 epoch-0 weights (which are just IDW)
-        ckpt_new = run / "models" / f"idw_residual_k8_s{args.seed}" / "best.pt"
-        if ckpt_new.exists():
-            shutil.copy(ckpt_new, ckpt_2000)
+        ckpt_final = old_ckpt_dir / "best.pt"
+        if ckpt_final.exists():
+            shutil.copy(ckpt_final, ckpt_2000)
+        elif ckpt_backup_dir.exists() and (ckpt_backup_dir / "best.pt").exists():
+            shutil.copy(ckpt_backup_dir / "best.pt", ckpt_2000)
         shutil.copy(split_backup, split_path)
         return {"checkpoint": str(ckpt_2000), "best_epoch_2000": 0}
 
@@ -211,9 +231,9 @@ def step_train_v2(args) -> dict:
              train_indices=np.arange(2000, dtype=np.int32),
              val_indices=np.arange(0, 400, dtype=np.int32))  # placeholder val
 
-    # Remove checkpoint from Stage 2
-    if old_ckpt.exists():
-        old_ckpt.unlink()
+    # Remove checkpoint so retraining starts fresh
+    if old_ckpt_dir.exists():
+        shutil.rmtree(old_ckpt_dir)
 
     print(f"  [Stage 3] Retraining on all 2000 for {best_epoch_2000} epochs")
     t0 = time.time()
@@ -226,8 +246,8 @@ def step_train_v2(args) -> dict:
         patience=best_epoch_2000 + 10, print_every=max(10, best_epoch_2000 // 5),
     )
 
-    # Copy final checkpoint
-    ckpt_final = run / "models" / f"idw_residual_k8_s{args.seed}" / "best.pt"
+    # Copy final checkpoint to 2000pt location
+    ckpt_final = old_ckpt_dir / "best.pt"
     ckpt_2000.parent.mkdir(parents=True, exist_ok=True)
     if ckpt_final.exists():
         shutil.copy(ckpt_final, ckpt_2000)
@@ -253,9 +273,12 @@ def step_cache_all(args) -> dict:
     data = args.data_dir
     device = _get_device(args)
 
-    # 3a: v2 cache
+    # 3a: v2 cache (skip if using 2000pt model — submit step regenerates)
     ckpt = _find_checkpoint(run, args.seed)
-    if not (run / "v2_base_targets.npy").exists():
+    is_2000pt = "_2000pt" in str(ckpt)
+    if is_2000pt:
+        print("  [3a] Using 2000-pt model, v2 cache will be regenerated at submit time")
+    elif not (run / "v2_base_targets.npy").exists():
         print("  [3a] Caching v2 predictions...")
         t0 = time.time()
         fit_robust_residual_map(
