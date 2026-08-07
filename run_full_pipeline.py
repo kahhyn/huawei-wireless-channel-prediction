@@ -124,28 +124,92 @@ def step_prepare(args) -> dict:
 # Step 2: Train v2 backbone
 # ============================================================================
 def step_train_v2(args) -> dict:
+    import shutil
     from wireless_baseline.residual_pipeline import train_idw_residual
 
-    # Skip if already trained
-    ckpt = _find_checkpoint(args.run_dir, args.seed)
-    if ckpt.exists():
-        print(f"  v2 checkpoint exists at {ckpt}, skipping training")
-        return {"checkpoint": str(ckpt)}
+    run = args.run_dir
+    ckpt_2000 = run / "models" / f"idw_residual_k8_s{args.seed}_2000pt" / "best.pt"
+
+    # Skip if 2000-pt model already trained
+    if ckpt_2000.exists():
+        print(f"  v2 2000-pt checkpoint exists, skipping")
+        return {"checkpoint": str(ckpt_2000)}
 
     device = _get_device(args)
-    print(f"  Training v2 k=8, epochs={args.epochs}, device={device}")
+
+    # ---- Stage 1: train on 1600/400 to find best epoch ----
+    ckpt_1600 = run / "models" / f"idw_residual_k8_s{args.seed}" / "best.pt"
+    best_epoch = args.epochs  # default
+    if not ckpt_1600.exists():
+        print(f"  [Stage 1] Training v2 on 1600/400 (epochs={args.epochs}, device={device})")
+        t0 = time.time()
+        result = train_idw_residual(
+            run, k=8, device_requested=device, seed=args.seed,
+            hidden_dim=48, cell_dim=32, max_logit_residual=0.75,
+            epochs=args.epochs, batch_size=args.batch_size,
+            learning_rate=args.lr, weight_decay=1e-6,
+            nmse_guard_weight=0.01, residual_regularization=1e-3,
+            patience=40, print_every=10,
+        )
+        best_epoch = result["best_epoch"]
+        print(f"  Stage 1 done in {time.time()-t0:.0f}s, best_epoch={best_epoch}")
+    else:
+        # Read best epoch from existing result
+        result_path = run / "models" / f"idw_residual_k8_s{args.seed}" / "train_result.json"
+        if result_path.exists():
+            with open(result_path) as f:
+                best_epoch = json.load(f).get("best_epoch", args.epochs)
+        print(f"  [Stage 1] 1600/400 model exists, best_epoch={best_epoch}")
+
+    # ---- Stage 2: retrain on ALL 2000 for best_epoch ----
+    if best_epoch <= 0:
+        print(f"  [Stage 2] best_epoch=0 (IDW without residual is optimal), "
+              f"copying 1600-pt model as 2000-pt")
+        ckpt_2000.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ckpt_1600, ckpt_2000)
+        # Restore split (was backed up but not modified)
+        split_backup = run / "split_1600_400.npz"
+        if split_backup.exists():
+            shutil.copy(split_backup, run / "split.npz")
+        return {"checkpoint": str(ckpt_2000), "best_epoch": 0}
+
+    print(f"  [Stage 2] Retraining v2 on all 2000 for {best_epoch} epochs")
+    # Temporarily create a split with all 2000 as training
+    split_path = run / "split.npz"
+    split_backup = run / "split_1600_400.npz"
+    if not split_backup.exists():
+        shutil.copy(split_path, split_backup)
+    # Create all-2000 split: train=all 2000, val=first 400 (placeholder)
+    np.savez(split_path,
+             original_indices=np.arange(2000, dtype=np.int64),
+             train_indices=np.arange(2000, dtype=np.int32),
+             val_indices=np.arange(1600, 2000, dtype=np.int32))
+    # Delete old 1600-pt checkpoint so retraining doesn't refuse
+    old_ckpt = run / "models" / f"idw_residual_k8_s{args.seed}" / "best.pt"
+    if old_ckpt.exists():
+        old_ckpt.unlink()
+
     t0 = time.time()
     result = train_idw_residual(
-        args.run_dir,
-        k=8, device_requested=device, seed=args.seed,
+        run, k=8, device_requested=device, seed=args.seed,
         hidden_dim=48, cell_dim=32, max_logit_residual=0.75,
-        epochs=args.epochs, batch_size=args.batch_size,
+        epochs=best_epoch, batch_size=args.batch_size,
         learning_rate=args.lr, weight_decay=1e-6,
         nmse_guard_weight=0.01, residual_regularization=1e-3,
-        patience=40, print_every=10,
+        patience=best_epoch + 10, print_every=max(10, best_epoch // 5),
     )
-    print(f"  Done in {time.time()-t0:.0f}s")
-    return result
+
+    # Rename checkpoint to 2000pt
+    ckpt_new = run / "models" / f"idw_residual_k8_s{args.seed}" / "best.pt"
+    ckpt_2000.parent.mkdir(parents=True, exist_ok=True)
+    if ckpt_new.exists():
+        shutil.copy(ckpt_new, ckpt_2000)
+
+    # Restore original split
+    shutil.copy(split_backup, split_path)
+
+    print(f"  Stage 2 done in {time.time()-t0:.0f}s, 2000-pt model at {ckpt_2000}")
+    return {"checkpoint": str(ckpt_2000), "best_epoch": best_epoch}
 
 
 # ============================================================================
@@ -647,20 +711,23 @@ def _get_device(args):
     except ImportError: return "cpu"
 
 def _find_checkpoint(run, seed=None):
-    """Find any v2 checkpoint in the run directory."""
+    """Find v2 checkpoint, preferring 2000-pt model."""
     models_dir = run / "models"
     if not models_dir.exists():
-        return run / "models" / f"idw_residual_k8_s{seed or 20260801}" / "best.pt"
-    # Try specific seed first
-    if seed:
-        ckpt = models_dir / f"idw_residual_k8_s{seed}" / "best.pt"
+        return run / "models" / f"idw_residual_k8_s{seed or 20260801}_2000pt" / "best.pt"
+    # Prefer 2000-pt
+    for suffix in ["_2000pt", ""]:
+        if seed:
+            ckpt = models_dir / f"idw_residual_k8_s{seed}{suffix}" / "best.pt"
+            if ckpt.exists(): return ckpt
+    # Try any idw_residual checkpoint, prefer 2000pt
+    for d in sorted(models_dir.glob("idw_residual_k8_*_2000pt")):
+        ckpt = d / "best.pt"
         if ckpt.exists(): return ckpt
-    # Try any idw_residual checkpoint
     for d in sorted(models_dir.glob("idw_residual_k8_*")):
         ckpt = d / "best.pt"
         if ckpt.exists(): return ckpt
-    # Return default path (doesn't exist yet)
-    return models_dir / f"idw_residual_k8_s{seed or 20260801}" / "best.pt"
+    return models_dir / f"idw_residual_k8_s{seed or 20260801}_2000pt" / "best.pt"
 
 
 # ============================================================================
