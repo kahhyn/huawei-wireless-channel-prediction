@@ -126,6 +126,12 @@ def step_prepare(args) -> dict:
 def step_train_v2(args) -> dict:
     from wireless_baseline.residual_pipeline import train_idw_residual
 
+    # Skip if already trained
+    ckpt = _find_checkpoint(args.run_dir, args.seed)
+    if ckpt.exists():
+        print(f"  v2 checkpoint exists at {ckpt}, skipping training")
+        return {"checkpoint": str(ckpt)}
+
     device = _get_device(args)
     print(f"  Training v2 k=8, epochs={args.epochs}, device={device}")
     t0 = time.time()
@@ -222,6 +228,19 @@ def step_evaluate(args) -> dict:
     from wireless_baseline.confidence_scale_pipeline import evaluate_confidence_scale
 
     run = args.run_dir
+    # Skip if metrics exist
+    pattern = "metrics_confidence-scale-v10-pointcloud-ridge-scale.json"
+    if list(run.glob(f"metrics_confidence-scale-v10-*.json")):
+        existing = run.glob(pattern)
+        for p in existing:
+            with open(p) as f: m = json.load(f)
+            print(f"  Evaluation exists: {p.name}")
+            print(f"    PAS={m['C1_PAS_cosine']:.6f} PDP={m['C2_PDP_cosine']:.6f} "
+                  f"NMSE={m['C3_global_NMSE']:.6f} Composite={m['composite_score']:.6f}")
+            return m
+        print("  Metrics exist, skipping evaluation")
+        return {}
+
     print("  Evaluating on 400 validation positions...")
     t0 = time.time()
     evaluate_confidence_scale(run, batch_size=args.batch_size, limit=0)
@@ -250,7 +269,7 @@ def step_evaluate(args) -> dict:
 # Step 5: Generate submission variants
 # ============================================================================
 def step_submit(args) -> dict:
-    """Generate 6 submission variants for 500 test positions."""
+    """Generate 6 submission variants — refit phase & scale on ALL 2000 positions."""
     from wireless_baseline.local_neural import (
         nearest_external_neighbours, nearest_training_neighbours,
         local_pair_features, normalize_pair_features,
@@ -275,10 +294,135 @@ def step_submit(args) -> dict:
     train_idx = split["train_indices"].copy()
     with open(run / "manifest.json") as f:
         bs = np.asarray(json.load(f)["bs_position"], dtype=np.float64)
-    cv10 = np.load(run / "confidence_scale_v10.npz", allow_pickle=False)
-    v2_tgt = np.load(run / "v2_base_targets.npy", allow_pickle=False)
-    v2_log = np.load(run / "v2_base_log10_rms.npy", allow_pickle=False)
     geo_feat = np.load(run / "pointcloud_geometry_v9.npz", allow_pickle=False)["features"]
+    all_ranges = np.linalg.norm(positions - bs.reshape(1, 3), axis=1)
+
+    # ================================================================
+    # Refit phase & scale on ALL 2000 positions
+    # ================================================================
+    print("Refitting phase & scale on all 2000 positions...")
+
+    # Generate v2 predictions for all 2000 via LOO
+    import torch
+    ckpt = _find_checkpoint(run, args.seed)
+    model, selected = _load_residual_model(ckpt, device)
+    k = int(selected["k"])
+
+    # LOO neighbours for all 2000
+    all_ngh_full, all_dist = nearest_training_neighbours(
+        positions, np.arange(len(positions), dtype=np.int64),
+        candidate_indices=np.arange(len(positions), dtype=np.int64),
+        k=k, exclude_same_index=True)
+
+    # v2 predictions for all 2000
+    v2_pred_c = np.zeros((len(positions), D), dtype=np.complex64)
+    v2_pred_log = np.zeros(len(positions), dtype=np.float32)
+    all_ngh = all_ngh_full  # these already index into full positions array
+
+    pair_raw = local_pair_features(positions, positions, all_ngh, bs.astype(np.float32))
+    pair_feat = normalize_pair_features(pair_raw,
+        np.asarray(selected["feature_mean"], dtype=np.float32),
+        np.asarray(selected["feature_std"], dtype=np.float32))
+
+    for start in range(0, len(positions), 16):
+        stop = min(len(positions), start + 16)
+        with torch.no_grad():
+            tt, pt, _ = model(
+                torch.from_numpy(np.array(targets[all_ngh[start:stop]], copy=True)).to(device),
+                torch.from_numpy(np.array(pair_feat[start:stop], copy=True)).to(device),
+                torch.from_numpy(np.array(all_dist[start:stop], copy=True)).to(device),
+                torch.from_numpy(np.array(log_rms[all_ngh[start:stop]], copy=True)).to(device))
+        v2_pred_c[start:stop] = (tt[:, :D] + 1j * tt[:, D:]).cpu().numpy().astype(np.complex64)
+        v2_pred_log[start:stop] = pt.cpu().numpy().astype(np.float32)
+    print(f"  v2 LOO predictions computed for all {len(positions)} positions")
+
+    # --- Refit phase on all 2000 ---
+    anc_all = all_ngh[:, 0]
+    dr_all = (all_ranges - all_ranges[anc_all]).astype(np.float64)
+    tc_all = targets[:, :D] + 1j * targets[:, D:]
+
+    cross_all = np.sum(np.conj(v2_pred_c) * tc_all, 1)
+    imp_all = np.abs(cross_all).astype(np.float64)
+    pt_all = np.where(imp_all > 1e-30, cross_all / imp_all, 1.0 + 0j)
+
+    cand = np.arange(-300, 0.01, 0.5, dtype=np.float64)
+    bs_v, bk, bb = -float("inf"), 0.0, 1.0 + 0j
+    W = imp_all * pt_all.astype(np.complex128)
+    for s in range(0, len(cand), 512):
+        v = cand[s:s + 512]; res = np.exp(-1j * v[:, None] * dr_all[None, :]) @ W
+        sc = np.abs(res); idx = int(np.argmax(sc))
+        if float(sc[idx]) > bs_v: bs_v, bk, bb = float(sc[idx]), float(v[idx]), complex(res[idx] / abs(res[idx])) if abs(res[idx]) > 1e-30 else 1.0 + 0j
+    print(f"  Phase (2000-pt): k={bk:.4f} bias={bb:.4f}")
+
+    # --- Refit scale on all 2000 ---
+    v2_ph_all = v2_pred_c * np.exp(1j * bk * dr_all).astype(np.complex64)[:, None] * bb
+    cs_all = np.real(np.sum(np.conj(v2_ph_all) * tc_all, 1))
+    pn2_all = np.sum(np.abs(v2_ph_all) ** 2, 1)
+    s_opt = np.where(pn2_all > 1e-30, cs_all / pn2_all, 0.0)
+    s_target = np.clip(s_opt, 0.1, 1.2)
+
+    basic_all = np.stack([all_ranges,
+        np.linalg.norm(positions - positions[anc_all], axis=1),
+        np.abs(dr_all)], 1).astype(np.float32)
+    pc8_all = geo_feat[:, :8].astype(np.float32)
+    feat_all = np.concatenate([basic_all, pc8_all], 1)
+
+    X = np.asarray(feat_all, dtype=np.float64); y = np.asarray(s_target, dtype=np.float64)
+    wt = np.asarray(pn2_all, dtype=np.float64)
+    mu, sg = np.mean(X, 0), np.std(X, 0); sg[sg < 1e-8] = 1.0
+    Xn = (X - mu) / sg; Ds = np.column_stack([np.ones(len(X)), Xn])
+    ws = np.maximum(wt / max(np.mean(wt), 1e-30), 1e-12)
+    G = Ds.T @ (ws[:, None] * Ds); P = np.eye(Ds.shape[1]) * 10.0; P[0, 0] = 0.0
+    try: cf = np.linalg.solve(G + P, Ds.T @ (ws * y))
+    except: cf = np.linalg.lstsq(G + P, Ds.T @ (ws * y), rcond=None)[0]
+    scale_coef = cf[1:].astype(np.float32); scale_inter = float(cf[0])
+    print(f"  Scale (2000-pt): intercept={scale_inter:.4f}")
+
+    # Save refit models
+    refit_model = {
+        "radial_k": bk, "radial_bias": [bb.real, bb.imag],
+        "scale_mean": mu.astype(np.float32), "scale_std": sg.astype(np.float32),
+        "scale_coefficient": scale_coef, "scale_intercept": scale_inter,
+        "scale_floor": 0.1, "scale_ceiling": 1.2,
+    }
+    np.savez(run / "v10_2000pt_model.npz",
+             radial_k=bk, radial_bias=np.array([bb.real, bb.imag]),
+             point_mean=mu.astype(np.float32), point_std=sg.astype(np.float32),
+             point_coefficient=scale_coef, point_intercept=np.float32(scale_inter),
+             scale_floor=np.float32(0.1), scale_ceiling=np.float32(1.2))
+
+    # ================================================================
+    # Now predict on test positions
+    # ================================================================
+    print("\nPredicting on 500 test positions...")
+    test_pos = np.load(data / "Round1_Test_Pos.npy", allow_pickle=False)
+    test_pos = np.asarray(test_pos[:500], dtype=np.float64)
+
+    # Test point cloud features
+    print("Extracting test point cloud features...")
+    cloud, _ = _read_binary_pointcloud((data / "Round1_Map.ply").resolve())
+    xyz_pc = np.ascontiguousarray(cloud[:, :3], dtype=np.float64)
+    n_pc = np.ascontiguousarray(cloud[:, 3:6], dtype=np.float32)
+    tree_pc = cKDTree(xyz_pc, leafsize=32)
+    wall_xyz = xyz_pc[np.abs(n_pc[:, 2]) < 0.55]
+    wall_tree = cKDTree(wall_xyz, leafsize=32)
+    test_pc = np.zeros((500, 8), dtype=np.float32)
+    for row in range(500):
+        rx = test_pos[row]; rv = rx - bs
+        d = float(np.linalg.norm(rv))
+        mb = min(4.0, 0.2 * d); mr = min(1.0, 0.1 * d)
+        cnt = max(2, int(np.ceil(max(d - mb - mr, 0.5) / 0.5)) + 1)
+        fracs = np.linspace(mb / max(d, 1e-9), 1.0 - mr / max(d, 1e-9), cnt)
+        samples = bs[None, :] + fracs[:, None] * rv[None, :]
+        clearance, _ = tree_pc.query(samples, k=1, workers=-1)
+        hit = np.flatnonzero(clearance < 0.5)
+        nw, _ = wall_tree.query(rx, k=1, workers=-1)
+        test_pc[row] = [np.min(clearance), np.mean(clearance < 0.3),
+            np.mean(clearance < 0.5), float(len(hit) > 0),
+            float(fracs[hit[0]]) if len(hit) else 1.0, nw,
+            wall_tree.query_ball_point(rx, 5.0, return_length=True),
+            wall_tree.query_ball_point(rx, 10.0, return_length=True)]
+        if (row + 1) % 100 == 0: print(f"  {row+1}/500")
 
     test_pos = np.load(data / "Round1_Test_Pos.npy", allow_pickle=False)
     test_pos = np.asarray(test_pos[:500], dtype=np.float64)
@@ -335,17 +479,39 @@ def step_submit(args) -> dict:
         v2_c[start:stop] = (tt[:, :D] + 1j * tt[:, D:]).cpu().numpy().astype(np.complex64)
         v2_l[start:stop] = pt.cpu().numpy().astype(np.float32)
 
-    # Common
-    anc = ngh[:, 0]
-    dr = (np.linalg.norm(test_pos - bs.reshape(1, 3), axis=1) - all_ranges[anc]).astype(np.float64)
-    basic = np.stack([np.linalg.norm(test_pos - bs.reshape(1, 3), axis=1),
-        np.linalg.norm(test_pos - positions[anc], axis=1), np.abs(dr)], 1).astype(np.float32)
-    test_feat = np.concatenate([basic, test_pc], 1)
-    v10_k = float(cv10["radial_k"])
-    v10_bias = complex(float(cv10["radial_bias"][0]), float(cv10["radial_bias"][1]))
-    v10_phase = np.exp(1j * v10_k * dr) * v10_bias
-    normed = (test_feat - cv10["point_mean"]) / np.maximum(cv10["point_std"], 1e-8)
-    raw_s = normed @ cv10["point_coefficient"] + float(cv10["point_intercept"])
+    # v2 predictions for test (using ALL 2000 as reference)
+    print("Computing v2 backbone predictions for test...")
+    ngh_t, dist_t = nearest_external_neighbours(
+        positions, test_pos, np.arange(len(positions), dtype=np.int64), k)
+    pair_raw_t = local_pair_features(positions, test_pos, ngh_t, bs.astype(np.float32))
+    pair_feat_t = normalize_pair_features(pair_raw_t,
+        np.asarray(selected["feature_mean"], dtype=np.float32),
+        np.asarray(selected["feature_std"], dtype=np.float32))
+
+    v2_c = np.zeros((500, D), dtype=np.complex64)
+    v2_l = np.zeros(500, dtype=np.float32)
+    for start in range(0, 500, 16):
+        stop = min(500, start + 16)
+        with torch.no_grad():
+            tt, pt, _ = model(
+                torch.from_numpy(np.array(targets[ngh_t[start:stop]], copy=True)).to(device),
+                torch.from_numpy(np.array(pair_feat_t[start:stop], copy=True)).to(device),
+                torch.from_numpy(np.array(dist_t[start:stop], copy=True)).to(device),
+                torch.from_numpy(np.array(log_rms[ngh_t[start:stop]], copy=True)).to(device))
+        v2_c[start:stop] = (tt[:, :D] + 1j * tt[:, D:]).cpu().numpy().astype(np.complex64)
+        v2_l[start:stop] = pt.cpu().numpy().astype(np.float32)
+
+    # Common features for test (with refit 2000-pt models)
+    anc_t = ngh_t[:, 0]
+    dr_t = (np.linalg.norm(test_pos - bs.reshape(1, 3), axis=1) - all_ranges[anc_t]).astype(np.float64)
+    basic_t = np.stack([np.linalg.norm(test_pos - bs.reshape(1, 3), axis=1),
+        np.linalg.norm(test_pos - positions[anc_t], axis=1), np.abs(dr_t)], 1).astype(np.float32)
+    test_feat = np.concatenate([basic_t, test_pc], 1)
+
+    # Use refit 2000-pt phase and scale
+    v10_phase = np.exp(1j * bk * dr_t) * bb
+    normed = (test_feat - mu.astype(np.float32)) / np.maximum(sg.astype(np.float32), 1e-8)
+    raw_s = normed @ scale_coef + scale_inter
 
     def _ch(pred_c, phase, scale, pred_log):
         N = len(pred_c); r = np.zeros((N, 256, 4, 192), dtype=np.complex64)
@@ -361,28 +527,28 @@ def step_submit(args) -> dict:
         p = out_dir / f"Round1_Test_Channel_{name}.npy"
         np.save(p, arr); print(f"  -> {p.name}")
 
-    # A: v10 default
-    print("\nA: v10 default")
-    sA = np.clip(raw_s, float(cv10["scale_floor"]), float(cv10["scale_ceiling"])).astype(np.float32)
-    _save(_ch(v2_c, v10_phase, sA, v2_l), "A_v10_default")
+    # A: v10 default (2000-pt phase + scale)
+    print("\nA: v10 (2000-pt phase+scale)")
+    sA = np.clip(raw_s, 0.1, 1.2).astype(np.float32)
+    _save(_ch(v2_c, v10_phase, sA, v2_l), "A_v10_default_2000pt")
 
     # B: no scale
     print("B: no scale")
-    _save(_ch(v2_c, v10_phase, np.ones(500, dtype=np.float32), v2_l), "B_no_scale")
+    _save(_ch(v2_c, v10_phase, np.ones(500, dtype=np.float32), v2_l), "B_no_scale_2000pt")
 
     # C: ceil=2.0
     print("C: relaxed ceiling")
-    _save(_ch(v2_c, v10_phase, np.clip(raw_s, float(cv10["scale_floor"]), 2.0).astype(np.float32), v2_l), "C_ceil2")
+    _save(_ch(v2_c, v10_phase, np.clip(raw_s, 0.1, 2.0).astype(np.float32), v2_l), "C_ceil2_2000pt")
 
     # D: no floor
     print("D: no floor")
-    _save(_ch(v2_c, v10_phase, np.clip(raw_s, 0.0, float(cv10["scale_ceiling"])).astype(np.float32), v2_l), "D_no_floor")
+    _save(_ch(v2_c, v10_phase, np.clip(raw_s, 0.0, 1.2).astype(np.float32), v2_l), "D_no_floor_2000pt")
 
-    # E: pure IDW
-    print("E: pure IDW (computing training IDW + phase + scale...)")
-    e_c, e_l, e_ph, e_sc = _make_pure_idw(positions, targets, log_rms, train_idx, test_pos,
-                                            ngh, dist, bs, all_ranges, geo_feat, test_feat)
-    _save(_ch(e_c, e_ph, e_sc, e_l), "E_pure_idw")
+    # E: pure IDW (refit on all 2000)
+    print("E: pure IDW (2000-pt refit)")
+    e_c, e_l, e_ph, e_sc = _make_pure_idw_2000pt(
+        positions, targets, log_rms, test_pos, ngh_t, dist_t, bs, all_ranges, geo_feat, test_feat)
+    _save(_ch(e_c, e_ph, e_sc, e_l), "E_pure_idw_2000pt")
 
     # F: ensemble
     print("F: ensemble")
@@ -395,27 +561,28 @@ def step_submit(args) -> dict:
         pf = np.concatenate([pc_i.real, pc_i.imag]).astype(np.float32)
         ci = normalized_target_to_channel_np(pf[None, :], float(e_l[i]), DELAY_INDICES)[0]
         chF[i] = (0.5 * cv + 0.5 * ci).astype(np.complex64)
-    _save(chF, "F_ensemble")
+    _save(chF, "F_ensemble_2000pt")
 
-    print(f"\nAll 6 variants saved to {out_dir}")
+    print(f"\nAll 6 variants (2000-pt refit) saved to {out_dir}")
     return {"output_dir": str(out_dir)}
 
 
-def _make_pure_idw(positions, targets, log_rms, train_idx, test_pos, ngh, dist, bs, all_ranges, geo_feat, test_feat):
-    """Pure IDW k=8 consensus + own phase + own scale."""
+def _make_pure_idw_2000pt(positions, targets, log_rms, test_pos, ngh, dist, bs, all_ranges, geo_feat, test_feat):
+    """Pure IDW k=8 consensus + own phase + scale — fit on ALL positions."""
     from wireless_baseline.local_neural import nearest_training_neighbours
 
-    _ftt = np.full(len(positions), -1, dtype=np.int64)
-    _ftt[train_idx] = np.arange(len(train_idx), dtype=np.int64)
+    N = len(positions); D = 24576
     tr_ngh_f, tr_dist = nearest_training_neighbours(
-        positions, train_idx, candidate_indices=train_idx, k=8, exclude_same_index=True)
-    tr_ngh = _ftt[tr_ngh_f]; tt = targets[train_idx]
+        positions, np.arange(N, dtype=np.int64),
+        candidate_indices=np.arange(N, dtype=np.int64),
+        k=8, exclude_same_index=True)
+    tr_ngh = tr_ngh_f; tt = targets
 
     # Training IDW
     D = 24576
-    tr_c = np.empty((len(train_idx), D), dtype=np.complex64)
+    tr_c = np.empty((N, D), dtype=np.complex64)
     w_tr = 1.0 / np.maximum(tr_dist, 1e-6) ** 2; w_tr /= w_tr.sum(1, keepdims=True)
-    for i in range(len(train_idx)):
+    for i in range(N):
         nc = tt[tr_ngh[i], :D] + 1j * tt[tr_ngh[i], D:]
         ph = np.ones(8, dtype=np.complex128)
         for _ in range(5):
@@ -424,8 +591,8 @@ def _make_pure_idw(positions, targets, log_rms, train_idx, test_pos, ngh, dist, 
         nc *= np.conj(ph)[:, None]; tr_c[i] = np.sum(nc * w_tr[i, :, None], 0).astype(np.complex64)
 
     # Fit phase
-    ta = tr_ngh[:, 0]; taf = train_idx[ta]
-    tdr = (all_ranges[train_idx] - all_ranges[taf]).astype(np.float64)
+    ta = tr_ngh[:, 0]
+    tdr = (all_ranges - all_ranges[ta]).astype(np.float64)
     tc = tt[:, :D] + 1j * tt[:, D:]
     cross = np.sum(np.conj(tr_c) * tc, 1); imp = np.abs(cross).astype(np.float64)
     pt = np.where(imp > 1e-30, cross / imp, 1.0 + 0j)
@@ -441,10 +608,10 @@ def _make_pure_idw(positions, targets, log_rms, train_idx, test_pos, ngh, dist, 
     tr_ph = tr_c * np.exp(1j * bk * tdr).astype(np.complex64)[:, None] * bb
     cs = np.real(np.sum(np.conj(tr_ph) * tc, 1)); pn2 = np.sum(np.abs(tr_ph) ** 2, 1)
     so = np.where(pn2 > 1e-30, cs / pn2, 0.0); st = np.clip(so, 0.1, 1.2)
-    tr_basic = np.stack([all_ranges[train_idx],
-        np.linalg.norm(positions[train_idx] - positions[taf], axis=1),
+    tr_basic = np.stack([all_ranges,
+        np.linalg.norm(positions - positions[ta], axis=1),
         np.abs(tdr)], 1).astype(np.float32)
-    tr_pc8 = geo_feat[train_idx, :8].astype(np.float32)
+    tr_pc8 = geo_feat[:, :8].astype(np.float32)
     tr_feat = np.concatenate([tr_basic, tr_pc8], 1)
     X = np.asarray(tr_feat, dtype=np.float64); y = np.asarray(st, dtype=np.float64)
     wt = np.asarray(pn2, dtype=np.float64); mu, sg = np.mean(X, 0), np.std(X, 0); sg[sg < 1e-8] = 1.0
@@ -479,15 +646,21 @@ def _get_device(args):
         import torch; return "cuda" if torch.cuda.is_available() else "cpu"
     except ImportError: return "cpu"
 
-def _find_checkpoint(run, seed):
-    pattern = f"idw_residual_k8_s{seed}"
-    ckpt = run / "models" / pattern / "best.pt"
-    if ckpt.exists(): return ckpt
-    # Try alternative seed
-    for alt_seed in [20260801, 20260731]:
-        alt = run / "models" / f"idw_residual_k8_s{alt_seed}" / "best.pt"
-        if alt.exists(): return alt
-    raise FileNotFoundError(f"Checkpoint not found. Looked for: {ckpt}")
+def _find_checkpoint(run, seed=None):
+    """Find any v2 checkpoint in the run directory."""
+    models_dir = run / "models"
+    if not models_dir.exists():
+        return run / "models" / f"idw_residual_k8_s{seed or 20260801}" / "best.pt"
+    # Try specific seed first
+    if seed:
+        ckpt = models_dir / f"idw_residual_k8_s{seed}" / "best.pt"
+        if ckpt.exists(): return ckpt
+    # Try any idw_residual checkpoint
+    for d in sorted(models_dir.glob("idw_residual_k8_*")):
+        ckpt = d / "best.pt"
+        if ckpt.exists(): return ckpt
+    # Return default path (doesn't exist yet)
+    return models_dir / f"idw_residual_k8_s{seed or 20260801}" / "best.pt"
 
 
 # ============================================================================
